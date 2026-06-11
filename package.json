@@ -1,0 +1,25 @@
+{
+  "name": "pi-provider-options",
+  "version": "0.1.0",
+  "description": "General provider-specific settings for pi.",
+  "type": "module",
+  "private": true,
+  "keywords": ["pi-package", "pi-extension", "provider-options", "codex"],
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "^0.74.1",
+    "@earendil-works/pi-coding-agent": "^0.74.1",
+    "@types/bun": "latest",
+    "typescript": "^5.9.3"
+  }
+}
