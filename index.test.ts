@@ -13,11 +13,15 @@ import {
   deepMerge,
   matchesRule,
   isFastCommandModel,
+  isFastModeConfig,
   normalizeConfig,
   parseProviderOptionsFlag,
+  parseServiceTierFlag,
   providerEntryToRule,
+  readJson,
   resolveConfig,
   updateFastModeConfig,
+  updateGlobalServiceTier,
   wildcardMatch,
   type ProviderOptionsConfig,
 } from "./index.js";
@@ -53,11 +57,11 @@ describe("matching", () => {
     expect(matchesRule({ name: "r", providers: ["anthropic"] }, m)).toBe(false);
   });
 
-  test("isFastCommandModel only allows openai-codex gpt-5.4 and gpt-5.5", () => {
-    expect(isFastCommandModel(model({ id: "gpt-5.4" }))).toBe(true);
+  test("isFastCommandModel allows all openai and openai-codex models", () => {
     expect(isFastCommandModel(model({ id: "gpt-5.5" }))).toBe(true);
-    expect(isFastCommandModel(model({ id: "gpt-5.6" }))).toBe(false);
-    expect(isFastCommandModel(model({ provider: "openai", id: "gpt-5.5" }))).toBe(false);
+    expect(isFastCommandModel(model({ id: "gpt-5.6-sol" }))).toBe(true);
+    expect(isFastCommandModel(model({ provider: "openai", api: "openai-responses", id: "gpt-5.6" }))).toBe(true);
+    expect(isFastCommandModel(model({ provider: "anthropic", api: "anthropic-messages", id: "claude-opus-4-6" }))).toBe(false);
   });
 });
 
@@ -168,11 +172,17 @@ describe("config and patches", () => {
     expect(applyPayloadPatch("not-object", { a: 1 })).toBe("not-object");
   });
 
-  test("updateFastModeConfig creates, enables, and removes the Codex fast setting", () => {
+  test("service-tier flag parser accepts only fast and default", () => {
+    expect(parseServiceTierFlag("fast")).toBe("fast");
+    expect(parseServiceTierFlag(" DEFAULT ")).toBe("default");
+    expect(parseServiceTierFlag("priority")).toBeUndefined();
+    expect(parseServiceTierFlag(true)).toBeUndefined();
+  });
+
+  test("updateFastModeConfig toggles the Codex service tier between fast and default", () => {
     expect(updateFastModeConfig(undefined, true)).toEqual({
       "openai-codex": {
         _apis: ["openai-codex-responses"],
-        _models: ["gpt-5.4", "gpt-5.5"],
         _enabled: true,
         service_tier: "fast",
       },
@@ -187,25 +197,62 @@ describe("config and patches", () => {
     expect(updateFastModeConfig({
       "openai-codex": { _enabled: true, model_context_window: 272000, service_tier: "fast" },
     }, false)).toEqual({
-      "openai-codex": { _enabled: true, model_context_window: 272000 },
+      "openai-codex": { _enabled: true, model_context_window: 272000, service_tier: "default" },
     });
 
     expect(updateFastModeConfig({
       "openai-codex": { _enabled: true, _models: ["gpt-5.5"], service_tier: "fast" },
       anthropic: { thinkingDisplay: "omitted" },
-    }, false)).toEqual({
+    }, false, "openai-codex", "gpt-5.6-sol")).toEqual({
+      "openai-codex": { _enabled: true, _models: ["gpt-5.5", "gpt-5.6-sol"], service_tier: "default" },
       anthropic: { thinkingDisplay: "omitted" },
     });
+
+    expect(updateFastModeConfig({}, true, "openai", "gpt-5.6")).toEqual({
+      openai: {
+        _apis: ["openai-responses"],
+        _enabled: true,
+        service_tier: "fast",
+      },
+    });
+  });
+
+  test("updateGlobalServiceTier preserves unrelated global settings", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "provider-options-global-tier-"));
+    try {
+      writeFileSync(join(tmp, "provider-options.json"), JSON.stringify({
+        "openai-codex": { _models: ["gpt-5.5"], service_tier: "fast", model_context_window: 272000 },
+        anthropic: { thinkingDisplay: "omitted" },
+      }), "utf8");
+
+      const path = updateGlobalServiceTier("default", tmp);
+      expect(path).toBe(join(tmp, "provider-options.json"));
+      expect(readJson(path)).toEqual({
+        "openai-codex": { _models: ["gpt-5.5"], service_tier: "default", model_context_window: 272000, _enabled: true },
+        anthropic: { thinkingDisplay: "omitted" },
+      });
+      expect(isFastModeConfig(readJson(path))).toBe(false);
+
+      updateGlobalServiceTier("fast", tmp);
+      expect(isFastModeConfig(readJson(path))).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 
 describe("extension runtime integration", () => {
-  async function createSessionWithProviderOptionsFlag(flagValue: string, cwd: string, agentDir: string) {
+  async function createSessionWithFlags(
+    flags: Map<string, boolean | string>,
+    cwd: string,
+    agentDir: string,
+    selectedModel: Model<Api> = model(),
+  ) {
     const services = await createAgentSessionServices({
       cwd,
       agentDir,
       authStorage: AuthStorage.inMemory(),
-      extensionFlagValues: new Map([["provider-options", flagValue]]),
+      extensionFlagValues: flags,
       resourceLoaderOptions: {
         extensionFactories: [providerOptionsExtension],
         noSkills: true,
@@ -218,7 +265,7 @@ describe("extension runtime integration", () => {
     const created = await createAgentSessionFromServices({
       services,
       sessionManager: SessionManager.inMemory(cwd),
-      model: model(),
+      model: selectedModel,
       thinkingLevel: "medium",
       noTools: "all",
     });
@@ -230,7 +277,7 @@ describe("extension runtime integration", () => {
     const tmp = mkdtempSync(join(tmpdir(), "provider-options-e2e-inline-"));
     try {
       const payload = { model: "gpt-5.5", input: "hello" };
-      const session = await createSessionWithProviderOptionsFlag('{"openai-codex":{"service_tier":"fast"}}', tmp, join(tmp, "agent"));
+      const session = await createSessionWithFlags(new Map([["provider-options", '{"openai-codex":{"service_tier":"fast"}}']]), tmp, join(tmp, "agent"));
       const patched = await session.extensionRunner.emitBeforeProviderRequest(payload);
       expect(patched).toEqual({ model: "gpt-5.5", input: "hello", service_tier: "priority" });
       expect(session.extensionRunner.getFlags().get("provider-options")?.type).toBe("string");
@@ -244,10 +291,98 @@ describe("extension runtime integration", () => {
     try {
       const configFile = join(tmp, "ci-provider-options.json");
       writeFileSync(configFile, JSON.stringify({ "openai-codex": { service_tier: "fast" } }), "utf8");
-      const session = await createSessionWithProviderOptionsFlag(configFile, tmp, join(tmp, "agent"));
+      const session = await createSessionWithFlags(new Map([["provider-options", configFile]]), tmp, join(tmp, "agent"));
       const patched = await session.extensionRunner.emitBeforeProviderRequest({ model: "gpt-5.5" });
       expect(patched).toEqual({ model: "gpt-5.5", service_tier: "priority" });
     } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("--service-tier persists the requested startup tier in the global config", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "provider-options-e2e-service-tier-"));
+    const agentDir = join(tmp, "agent");
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    try {
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      mkdirSync(agentDir, { recursive: true });
+      writeFileSync(join(agentDir, "provider-options.json"), JSON.stringify({
+        "openai-codex": { service_tier: "fast", model_context_window: 272000 },
+        anthropic: { thinkingDisplay: "omitted" },
+      }), "utf8");
+
+      const session = await createSessionWithFlags(new Map([["service-tier", "default"]]), tmp, agentDir);
+      expect(session.extensionRunner.getFlags().get("service-tier")?.type).toBe("string");
+      expect(readJson(join(agentDir, "provider-options.json"))).toEqual({
+        "openai-codex": { service_tier: "default", model_context_window: 272000, _enabled: true },
+        anthropic: { thinkingDisplay: "omitted" },
+      });
+      expect(await session.extensionRunner.emitBeforeProviderRequest({ model: "gpt-5.5" })).toEqual({
+        model: "gpt-5.5",
+        service_tier: "default",
+      });
+    } finally {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("--fast enables fast tier at startup for the selected OpenAI model", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "provider-options-e2e-fast-flag-"));
+    const agentDir = join(tmp, "agent");
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    try {
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      const selectedModel = model({ id: "gpt-5.6-sol" });
+      const session = await createSessionWithFlags(new Map([["fast", true]]), tmp, agentDir, selectedModel);
+      expect(session.extensionRunner.getFlags().get("fast")?.type).toBe("boolean");
+      expect(isFastModeConfig(readJson(join(agentDir, "provider-options.json")))).toBe(true);
+      expect(await session.extensionRunner.emitBeforeProviderRequest({ model: "gpt-5.6-sol" })).toMatchObject({
+        service_tier: "priority",
+      });
+    } finally {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("/fast toggles GPT-5.6 between fast and default in the global config", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "provider-options-e2e-fast-command-"));
+    const agentDir = join(tmp, "agent");
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    try {
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      mkdirSync(agentDir, { recursive: true });
+      writeFileSync(join(agentDir, "provider-options.json"), JSON.stringify({
+        "openai-codex": {
+          _apis: ["openai-codex-responses"],
+          _models: ["gpt-5.4", "gpt-5.5"],
+          _enabled: true,
+          service_tier: "default",
+        },
+      }), "utf8");
+      const selectedModel = model({ id: "gpt-5.6-sol" });
+      const session = await createSessionWithFlags(new Map(), tmp, agentDir, selectedModel);
+      const command = session.extensionRunner.getCommand("fast");
+      expect(command).toBeDefined();
+
+      await command!.handler("", session.extensionRunner.createCommandContext());
+      expect(readJson(join(agentDir, "provider-options.json"))).toMatchObject({
+        "openai-codex": {
+          _models: ["gpt-5.4", "gpt-5.5", "gpt-5.6-sol"],
+          service_tier: "fast",
+        },
+      });
+
+      await command!.handler("", session.extensionRunner.createCommandContext());
+      expect(readJson(join(agentDir, "provider-options.json"))).toMatchObject({
+        "openai-codex": { _enabled: true, service_tier: "default" },
+      });
+    } finally {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
       rmSync(tmp, { recursive: true, force: true });
     }
   });

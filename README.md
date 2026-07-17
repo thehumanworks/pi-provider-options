@@ -28,14 +28,24 @@ Project override:
 <repo>/.pi/provider-options.json
 ```
 
-CI/one-off override:
+CI/one-off provider-options override:
 
 ```bash
 pi -e ./pi-provider-options --provider-options='{"openai-codex":{"service_tier":"fast"}}' --print "..."
 pi -e ./pi-provider-options --provider-options=./ci-provider-options.json --print "..."
 ```
 
-`--provider-options` takes precedence over project/global config files. Inline JSON is read-only for commands like `/fast`; passing a file path keeps the config writable.
+Persistent service-tier selection at startup:
+
+```bash
+pi -e ./pi-provider-options --fast
+pi -e ./pi-provider-options --service-tier=fast
+pi -e ./pi-provider-options --service-tier=default
+```
+
+`--fast` is shorthand for `--service-tier=fast`. `--service-tier` accepts only `fast` or `default`; when both flags are present, `--service-tier` wins. The startup flag updates the selected `openai` or `openai-codex` provider entry in the global `~/.pi/agent/provider-options.json`, enables it, and preserves unrelated settings. A project config can still override the persisted global value.
+
+`--provider-options` takes precedence over project/global config files. Inline JSON is read-only for `/provider-options rule`; passing a file path keeps that selected config writable. `/fast`, `--fast`, and `--service-tier` always persist to the global config.
 
 Default config:
 
@@ -44,9 +54,7 @@ Default config:
   "openai-codex": {
     "_enabled": false,
     "_apis": ["openai-codex-responses"],
-    "_models": ["gpt-5.4", "gpt-5.5"],
-    "service_tier": "fast",
-    "model_context_window": 272000
+    "service_tier": "fast"
   }
 }
 ```
@@ -161,7 +169,9 @@ When `openai-codex.service_tier` is `fast`, the extension also shows `⚡︎ Fas
 /provider-options rule <provider-or-rule-name> off
 ```
 
-`/fast` toggles `openai-codex.service_tier` between fast mode and unset. It is intended for `openai-codex/gpt-5.4` and `openai-codex/gpt-5.5`; the command rejects other current models and is hidden from interactive slash-command autocomplete when another model is selected.
+In the interactive TUI, `/fast` reads the selected `openai` or `openai-codex` provider's global `service_tier` value and toggles it between `"fast"` and `"default"`. `/fast on` and `/fast off` set those values explicitly, while `/fast status` reports the persisted state. The command supports current OpenAI models, including GPT-5.6 variants, and preserves unrelated global settings.
+
+The command is hidden from interactive slash-command autocomplete only when the selected model is not provided by `openai` or `openai-codex`.
 
 ## Examples
 

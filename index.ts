@@ -102,10 +102,16 @@ export interface CollectedPatches {
 const PACKAGE_NAME = "pi-provider-options";
 const CONFIG_BASENAME = "provider-options.json";
 const FLAG_NAME = "provider-options";
+const FAST_FLAG_NAME = "fast";
+const SERVICE_TIER_FLAG_NAME = "service-tier";
 const STATUS_KEY = PACKAGE_NAME;
-const FAST_COMMAND_PROVIDER = "openai-codex";
-const FAST_COMMAND_API = "openai-codex-responses";
-export const FAST_COMMAND_MODELS = ["gpt-5.4", "gpt-5.5"] as const;
+const DEFAULT_FAST_COMMAND_PROVIDER = "openai-codex";
+const FAST_COMMAND_PROVIDERS = {
+  openai: "openai-responses",
+  "openai-codex": "openai-codex-responses",
+} as const;
+export type FastCommandProvider = keyof typeof FAST_COMMAND_PROVIDERS;
+export type ServiceTierFlag = "fast" | "default";
 
 export const SUPPORTED_NATIVE_APIS = [
   "anthropic-messages",
@@ -122,7 +128,6 @@ export const DEFAULT_CONFIG: ProviderOptionsConfig = {
   "openai-codex": {
     _enabled: false,
     _apis: ["openai-codex-responses"],
-    _models: ["gpt-5.4", "gpt-5.5"],
     service_tier: "fast",
   },
 };
@@ -288,12 +293,22 @@ export function normalizeConfig(value: unknown, fallback: ProviderOptionsConfig 
   return { rules };
 }
 
-export function configPaths(cwd: string, agentDir = getAgentDir(), home = homedir()): { project: string; global: string } {
+export function globalConfigPath(agentDir = getAgentDir(), home = homedir()): string {
   const globalRoot = agentDir || join(home, ".pi", "agent");
+  return join(globalRoot, CONFIG_BASENAME);
+}
+
+export function configPaths(cwd: string, agentDir = getAgentDir(), home = homedir()): { project: string; global: string } {
   return {
     project: join(cwd, ".pi", CONFIG_BASENAME),
-    global: join(globalRoot, CONFIG_BASENAME),
+    global: globalConfigPath(agentDir, home),
   };
+}
+
+export function parseServiceTierFlag(value: unknown): ServiceTierFlag | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "fast" || normalized === "default" ? normalized : undefined;
 }
 
 export function readJson(path: string): unknown | undefined {
@@ -567,48 +582,59 @@ interface OriginalModelMetadata {
   maxTokens: number;
 }
 
-function isCodexFast(model: Model<Api> | undefined, patches: CollectedPatches): boolean {
-  if (!model || model.provider !== FAST_COMMAND_PROVIDER) return false;
-  return patches.options.service_tier === "fast" || patches.options.serviceTier === "fast" || patches.options.serviceTier === "priority";
+function fastCommandProvider(model: Pick<Model<Api>, "provider"> | undefined): FastCommandProvider | undefined {
+  if (!model || !Object.hasOwn(FAST_COMMAND_PROVIDERS, model.provider)) return undefined;
+  return model.provider as FastCommandProvider;
 }
 
 export function isFastCommandModel(model: Pick<Model<Api>, "provider" | "id"> | undefined): boolean {
-  return !!model && model.provider === FAST_COMMAND_PROVIDER && (FAST_COMMAND_MODELS as readonly string[]).includes(model.id);
+  return fastCommandProvider(model) !== undefined;
 }
 
-function isProviderMetadataOnlyKey(key: string): boolean {
-  return PROVIDER_METADATA_KEYS.has(key);
+export function isFastModeConfig(raw: unknown, provider: FastCommandProvider = DEFAULT_FAST_COMMAND_PROVIDER): boolean {
+  if (!isRecord(raw)) return false;
+  const entry = raw[provider];
+  if (!isRecord(entry) || entry._enabled === false) return false;
+  const tier = entry.service_tier ?? entry.serviceTier;
+  return tier === "fast" || tier === "priority";
 }
 
-export function updateFastModeConfig(raw: unknown, enabled: boolean): JsonObject {
+function includeFilterValue(entry: JsonObject, key: "_apis" | "_models", value: string | undefined): void {
+  if (!value || !Array.isArray(entry[key])) return;
+  const values = normalizeStringArray(entry[key]) ?? [];
+  if (!values.some((pattern) => wildcardMatch(pattern, value))) entry[key] = [...values, value];
+}
+
+export function updateFastModeConfig(
+  raw: unknown,
+  enabled: boolean,
+  provider: FastCommandProvider = DEFAULT_FAST_COMMAND_PROVIDER,
+  modelId?: string,
+): JsonObject {
   const next: JsonObject = isRecord(raw) ? { ...(raw as JsonObject) } : {};
-  const existing = isRecord(next[FAST_COMMAND_PROVIDER]) ? { ...(next[FAST_COMMAND_PROVIDER] as JsonObject) } : undefined;
+  const existing = isRecord(next[provider]) ? { ...(next[provider] as JsonObject) } : undefined;
+  const entry = existing ?? { _apis: [FAST_COMMAND_PROVIDERS[provider]] };
 
-  if (enabled) {
-    const entry = existing ?? {
-      _apis: [FAST_COMMAND_API],
-      _models: [...FAST_COMMAND_MODELS],
-    };
-    delete entry.serviceTier;
-    next[FAST_COMMAND_PROVIDER] = {
-      ...entry,
-      _enabled: true,
-      service_tier: "fast",
-    };
-    return next;
-  }
-
-  if (!existing) return next;
-  delete existing.service_tier;
-  delete existing.serviceTier;
-
-  const hasNonMetadataFields = Object.keys(existing).some((key) => !isProviderMetadataOnlyKey(key));
-  if (hasNonMetadataFields) {
-    next[FAST_COMMAND_PROVIDER] = existing;
-  } else {
-    delete next[FAST_COMMAND_PROVIDER];
-  }
+  includeFilterValue(entry, "_apis", FAST_COMMAND_PROVIDERS[provider]);
+  includeFilterValue(entry, "_models", modelId);
+  delete entry.serviceTier;
+  next[provider] = {
+    ...entry,
+    _enabled: true,
+    service_tier: enabled ? "fast" : "default",
+  };
   return next;
+}
+
+export function updateGlobalServiceTier(
+  tier: ServiceTierFlag,
+  agentDir = getAgentDir(),
+  provider: FastCommandProvider = DEFAULT_FAST_COMMAND_PROVIDER,
+  modelId?: string,
+): string {
+  const path = globalConfigPath(agentDir);
+  writeJson(path, updateFastModeConfig(readJson(path), tier === "fast", provider, modelId));
+  return path;
 }
 
 function summarizePatches(patches: CollectedPatches): string {
@@ -630,7 +656,7 @@ function formatStatusNumber(value: number): string {
 }
 
 function serviceTierStatus(model: Model<Api> | undefined, patches: CollectedPatches): string | undefined {
-  if (!model || model.provider !== FAST_COMMAND_PROVIDER) return undefined;
+  if (!fastCommandProvider(model)) return undefined;
   const serviceTier = patches.options.serviceTier ?? patches.options.service_tier ?? patches.payload.service_tier;
   if (serviceTier === "fast" || serviceTier === "priority") return "⚡︎ Fast";
   return typeof serviceTier === "string" && serviceTier ? `tier:${serviceTier}` : undefined;
@@ -655,6 +681,15 @@ function commandUsage(): string {
 export default function providerOptionsExtension(pi: ExtensionAPI): void {
   pi.registerFlag(FLAG_NAME, {
     description: "Provider options as an inline JSON object or path to a JSON file",
+    type: "string",
+  });
+  pi.registerFlag(FAST_FLAG_NAME, {
+    description: "Start with fast service tier enabled for the selected OpenAI model",
+    type: "boolean",
+    default: false,
+  });
+  pi.registerFlag(SERVICE_TIER_FLAG_NAME, {
+    description: "Set the selected OpenAI model's service tier to fast or default and persist it globally",
     type: "string",
   });
 
@@ -742,12 +777,16 @@ export default function providerOptionsExtension(pi: ExtensionAPI): void {
     );
   }
 
-  function setFastMode(enabled: boolean, cwd = process.cwd()): boolean {
-    if (!config.writable) return false;
-    const raw = readJson(config.path);
-    writeJson(config.path, updateFastModeConfig(raw, enabled));
-    config = resolveConfig(cwd, getAgentDir(), flagValue());
-    return true;
+  function setFastMode(enabled: boolean, ctx: Pick<ExtensionContext, "cwd" | "model">): boolean {
+    const provider = fastCommandProvider(ctx.model);
+    if (!provider) return false;
+    try {
+      updateGlobalServiceTier(enabled ? "fast" : "default", getAgentDir(), provider, ctx.model?.id);
+      config = resolveConfig(ctx.cwd, getAgentDir(), flagValue());
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function setRuleEnabled(name: string, enabled: boolean): boolean {
@@ -788,7 +827,25 @@ export default function providerOptionsExtension(pi: ExtensionAPI): void {
     return applyPayloadPatch(event.payload, patches.payload);
   });
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
+    if (event.reason === "startup") {
+      const rawServiceTier = pi.getFlag(SERVICE_TIER_FLAG_NAME);
+      const serviceTier = parseServiceTierFlag(rawServiceTier);
+      const startupTier = serviceTier ?? (rawServiceTier === undefined && pi.getFlag(FAST_FLAG_NAME) === true ? "fast" : undefined);
+      if (rawServiceTier !== undefined && serviceTier === undefined) {
+        ctx.ui.notify(`--${SERVICE_TIER_FLAG_NAME} must be fast or default`, "error");
+      } else if (startupTier !== undefined) {
+        const provider = fastCommandProvider(ctx.model) ?? DEFAULT_FAST_COMMAND_PROVIDER;
+        const modelId = fastCommandProvider(ctx.model) ? ctx.model?.id : undefined;
+        try {
+          updateGlobalServiceTier(startupTier, getAgentDir(), provider, modelId);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          ctx.ui.notify(`Failed to update ${globalConfigPath()}: ${message}`, "error");
+        }
+      }
+    }
+
     refresh(ctx);
     installFastAutocompleteFilter(ctx);
     updateFastCommandEligibility(ctx);
@@ -807,7 +864,7 @@ export default function providerOptionsExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("fast", {
-    description: "Toggle OpenAI Codex fast service tier for gpt-5.4/gpt-5.5",
+    description: "Toggle fast service tier for the selected OpenAI model",
     getArgumentCompletions(prefix) {
       return ["on", "off", "status"]
         .filter((item) => item.startsWith(prefix.trim()))
@@ -816,16 +873,17 @@ export default function providerOptionsExtension(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       refresh(ctx);
       updateFastCommandEligibility(ctx);
-      if (!isFastCommandModel(ctx.model)) {
-        ctx.ui.notify(`/fast is only available for ${FAST_COMMAND_PROVIDER}/${FAST_COMMAND_MODELS.join(` or ${FAST_COMMAND_PROVIDER}/`)}; current model is ${modelKey(ctx.model)}`, "warning");
+      const provider = fastCommandProvider(ctx.model);
+      if (!provider) {
+        ctx.ui.notify(`/fast is only available for openai and openai-codex models; current model is ${modelKey(ctx.model)}`, "warning");
         return;
       }
 
       const action = args.trim().toLowerCase();
-      const patches = collectPatches(config, ctx.model);
-      const currentlyFast = isCodexFast(ctx.model, patches);
+      const fastConfigPath = globalConfigPath();
+      const currentlyFast = isFastModeConfig(readJson(fastConfigPath), provider);
       if (action === "status") {
-        ctx.ui.notify(`Fast service tier is ${currentlyFast ? "ON" : "OFF"} for ${modelKey(ctx.model)}; config=${config.path}`, currentlyFast ? "info" : "warning");
+        ctx.ui.notify(`Fast service tier is ${currentlyFast ? "ON" : "OFF"} for ${modelKey(ctx.model)}; config=${fastConfigPath}`, currentlyFast ? "info" : "warning");
         return;
       }
       if (action && action !== "on" && action !== "off") {
@@ -834,14 +892,14 @@ export default function providerOptionsExtension(pi: ExtensionAPI): void {
       }
 
       const nextEnabled = action === "on" ? true : action === "off" ? false : !currentlyFast;
-      if (!setFastMode(nextEnabled, ctx.cwd)) {
-        ctx.ui.notify(`/fast cannot modify inline --${FLAG_NAME} config; pass a file path or edit ${config.path}`, "error");
+      if (!setFastMode(nextEnabled, ctx)) {
+        ctx.ui.notify(`/fast could not update ${fastConfigPath}`, "error");
         return;
       }
       refresh(ctx);
       applyModelMetadataOverrides(ctx);
       updateStatus(ctx);
-      ctx.ui.notify(`Fast service tier ${nextEnabled ? "ON" : "OFF"} for ${modelKey(ctx.model)}; config=${config.path}`, "info");
+      ctx.ui.notify(`Fast service tier ${nextEnabled ? "ON" : "OFF"} for ${modelKey(ctx.model)}; config=${fastConfigPath}`, "info");
     },
   });
 
@@ -915,14 +973,18 @@ export const _test = {
   collectPatches,
   configPaths,
   deepMerge,
+  globalConfigPath,
   isFastCommandModel,
+  isFastModeConfig,
   matchesRule,
   normalizeConfig,
   normalizeRule,
   parseProviderOptionsFlag,
+  parseServiceTierFlag,
   providerEntryToRule,
   resolveConfig,
   statusText,
   updateFastModeConfig,
+  updateGlobalServiceTier,
   wildcardMatch,
 };
